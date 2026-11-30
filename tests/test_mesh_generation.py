@@ -135,6 +135,63 @@ def test_refinement_is_actually_fine_at_the_center(built):
 
 
 @needs_mesh_tools
+def test_mesh_density_follows_the_requested_resolution(built):
+    """meshDensity = (high_res / h)**4 and nominalMinDc = high_res, so that MONAN's
+    dx = config_len_disp / meshDensity**0.25 is the local spacing (mesh_density.py)."""
+    import netCDF4
+    for case, b in built.items():
+        if case.startswith('_'):
+            continue
+        p = b['p']
+        with netCDF4.Dataset(b['dir'] / f"{b['name']}.grid.nc") as nc:
+            rho = nc.variables['meshDensity'][:]
+            nmd_km = float(nc.variables['nominalMinDc'][...]) * geo.EARTH_RADIUS_KM
+        assert abs(rho.max() - 1) < 1e-9, case
+        assert abs(nmd_km / p['high_res'] - 1) < 1e-6, case
+        if p['refinement'] == 'uniform' and p['cut'] == 'global':
+            assert np.ptp(rho) < 1e-12, case
+        elif p['refinement'] != 'uniform':
+            # the coarsest cells of the domain must not look like the finest ones
+            assert rho.min() < 0.5, case
+
+
+@needs_mesh_tools
+def test_constant_mesh_density_is_flagged_and_fixed(built, tmp_path):
+    """meshDensity = 1 everywhere (what mpas_tools writes) on a variable-resolution
+    mesh fails the check; tools/set_mesh_density.py repairs it in place."""
+    import shutil
+    import netCDF4
+    from vtxmpasmeshes import mesh_checks as mc
+    b = built['circle-global']                         # 80 -> 240 km
+    grid = tmp_path / 'm.grid.nc'
+    shutil.copy(b['dir'] / f"{b['name']}.grid.nc", grid)
+    with netCDF4.Dataset(grid, 'a') as nc:
+        nc.variables['meshDensity'][:] = 1.0
+    assert not mc.check_mesh_density(mc.Mesh(str(grid))).ok
+    proc = subprocess.run([sys.executable, str(REPO / 'tools' / 'set_mesh_density.py'), str(grid)],
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    r = mc.check_mesh_density(mc.Mesh(str(grid)))
+    assert r.ok, r.message
+
+
+@needs_mesh_tools
+def test_uniform_mesh_keeps_mesh_density_one(built, tmp_path):
+    import shutil
+    import netCDF4
+    b = built['uniform-global']
+    grid = tmp_path / 'u.grid.nc'
+    shutil.copy(b['dir'] / f"{b['name']}.grid.nc", grid)
+    subprocess.run([sys.executable, str(REPO / 'tools' / 'set_mesh_density.py'), str(grid)],
+                   check=True, capture_output=True)
+    with netCDF4.Dataset(grid) as nc:
+        rho = nc.variables['meshDensity'][:]
+        nmd_km = float(nc.variables['nominalMinDc'][...]) * geo.EARTH_RADIUS_KM
+    assert np.all(rho == 1.0)                    # not the few-% scatter of the cells
+    assert abs(nmd_km / 240 - 1) < 0.05
+
+
+@needs_mesh_tools
 def test_no_report_skips_plot_and_report(tmp_path):
     proc = run_create(CASES['uniform-global'], tmp_path, extra=['--no_report'])
     assert proc.returncode == 0, proc.stderr[-2000:]

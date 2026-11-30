@@ -35,6 +35,7 @@ Exit code: 0 = no errors, 1 = errors (or, with --strict, errors or warnings),
 """
 import argparse
 import sys
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -150,9 +151,11 @@ def main(argv=None):
     print(f'Input file:  {input_file or "- not given: resolution-map checks skipped"}')
     print()
 
+    t0 = time.time()
     results = mc.check_mesh(str(grid), p, graph_file=str(graph) if graph else None,
                             partition_file=str(part) if part else None, nparts=nparts)
     print(mc.report(results))
+    print(f'(checks took {time.time() - t0:.1f} s)')
 
     n_err = sum(not r.ok and r.severity == 'error' for r in results)
     n_warn = sum(not r.ok and r.severity != 'error' for r in results)
@@ -181,7 +184,7 @@ def write_report(grid, p, results, graph, part, nparts, out_dir):
         png, html = _write(str(grid), p, results, str(out), name,
                            graph_file=str(graph) if graph else None,
                            part_file=str(part) if part else None, nparts=nparts or 1,
-                           made_by='tools/check_mesh.py')
+                           made_by='tools/check_mesh.py', log=print)
     except Exception as err:
         print(f'WARNING: the report could not be made ({type(err).__name__}: {err}). '
               'The check results above are still valid.', file=sys.stderr)

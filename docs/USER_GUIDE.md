@@ -285,6 +285,22 @@ The papers and documents behind each check, to read in full when you need to.
    gpmetis -minconn -contig -niter=200 <name>.graph.info 128
    ```
 5. A model time step to start from: about **6 seconds per km of the smallest cell** (a rule of thumb; the web page shows it). Check against the MPAS-Atmosphere user's guide and reduce it if the model is unstable.
+6. **`config_len_disp`** (namelist `&nhyd_model`) can be left unset: the mesh carries `nominalMinDc`, the finest cell spacing, and MONAN takes `config_len_disp` from it. If you set it, use the value printed when the mesh was built (`config_len_disp = ... m`).
+
+### Why meshes carry `meshDensity` and `nominalMinDc`
+
+MONAN takes the local grid spacing of every cell as **`config_len_disp / meshDensity^¼`**. It uses that spacing to scale the horizontal diffusion (2D Smagorinsky, 4th-order hyperdiffusion), the upper absorbing layer and the regional relaxation zone, and it hands it to the scale-aware physics (convection — including the MONAN default `cu_gf_monan` — PBL, surface layer, cloud fraction, orographic gravity-wave drag). So `meshDensity` must be 1 at the finest cells and `(finest spacing / local spacing)^4` elsewhere.
+
+The generator writes it from the requested resolution map. `mpas_tools` alone — and so meshes built by this generator before this was added — writes `meshDensity = 1` everywhere: correct for uniform meshes, but on a variable-resolution mesh MONAN would treat every coarse cell as one of the finest (far too little diffusion there, convection and other physics configured for the wrong grid spacing).
+
+- **Check any mesh:** `python3 tools/check_mesh.py <mesh>` — the check *meshDensity matches cell spacing* fails if it is wrong.
+- **Fix an existing mesh in place** (only these two fields change; the graph and partition files stay valid):
+  ```bash
+  python3 tools/set_mesh_density.py grids/<name>.region/<name>.region.grid.nc
+  # or, for a mesh of this generator, from its requested map:
+  python3 tools/set_mesh_density.py <mesh>.grid.nc --input_file mesh_input_file.txt
+  ```
+  Do it **before** running `init_atmosphere`; `static.nc` / `init.nc` made earlier carry the old values — fix them the same way or re-run the pre-processing.
 
 ---
 

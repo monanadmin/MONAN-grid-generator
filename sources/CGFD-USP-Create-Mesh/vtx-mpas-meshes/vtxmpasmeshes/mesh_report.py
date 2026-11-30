@@ -19,6 +19,7 @@ import datetime
 import html
 import io
 import os
+import time
 
 import numpy as np
 import matplotlib
@@ -68,6 +69,10 @@ EXPLAIN = {
                        'MPAS does not require smooth grading; steep transitions are valid but lower local '
                        'accuracy and can affect waves and scale-dependent physics, so check the fields near '
                        'them. The 1.5 limit is empirical.', '1, 8, 9'),
+    'meshDensity matches cell spacing': ('MPAS structure', 'The model takes its local grid spacing as '
+                                         'len_disp / meshDensity^¼; it must follow the actual spacing.',
+                                         'Wrong values mis-scale the horizontal diffusion and the scale-aware '
+                                         'physics (convection, PBL, GWDO) in MONAN.', ''),
     'boundary layers': ('Limited area', 'bdyMaskCell has all 7 nested layers; missing neighbours only in layer 7.',
                         'Regional MPAS-A uses 5 relaxation + 2 specified layers.', '10, 11'),
     'graph.info': ('Limited area', 'The graph file matches the cell neighbours.',
@@ -131,6 +136,13 @@ def _centre(m, p):
     """(lat, lon) the maps are centred on: the requested centre, or else the finest cells."""
     if p is not None:
         return p['lat'], p['lon']
+    if '_centre' in m.__dict__:
+        return m._centre
+    m._centre = _finest_cells_centre(m)
+    return m._centre
+
+
+def _finest_cells_centre(m):
     size = mc.cell_size_km(m)
     if size.max() > 1.05 * size.min():
         fine = size <= np.percentile(size, 1)
@@ -156,19 +168,30 @@ def _fine_extent(m, lon0):
     return (lon.min() - pad, lon.max() + pad, max(lat.min() - pad, -90), min(lat.max() + pad, 90))
 
 
+def _padded_vertices(m):
+    """verticesOnCell with every row padded to maxEdges by repeating its last vertex.
+
+    A repeated point adds nothing to a polygon, so all cells fit in one
+    (nCells, maxEdges) array and are handled with array operations, not a loop."""
+    if '_padded_voc' not in m.__dict__:
+        j = np.minimum(np.arange(m.voc.shape[1])[None, :], m.nEdgesOnCell[:, None] - 1)
+        m._padded_voc = m.voc[np.arange(m.nCells)[:, None], j]
+    return m._padded_voc
+
+
 def _cell_polygons(m, lon0):
-    """Cell polygons in (lon, lat) degrees, longitudes continuous around lon0."""
-    latv = np.degrees(m.v['latVertex'])
-    lonv = _unwrap(np.degrees(m.v['lonVertex']), lon0)
-    polys, keep = [], []
-    for i in range(m.nCells):
-        vs = m.voc[i, :m.nEdgesOnCell[i]]
-        lo, la = lonv[vs], latv[vs]
-        if lo.max() - lo.min() > 180:          # cell split by the far-side seam
-            continue
-        polys.append(np.column_stack([lo, la]))
-        keep.append(i)
-    return polys, np.array(keep, dtype=int)
+    """Cell polygons as an (n, maxEdges, 2) array in the coordinates of a
+    PlateCarree(central_longitude=lon0) map: x = longitude - lon0 in [-180, 180), y = latitude.
+    Cells split by the seam on the far side of the map are left out (keep = the others).
+    Cached per lon0: the report draws the same cells on several maps."""
+    cache = m.__dict__.setdefault('_polygon_cache', {})
+    if lon0 not in cache:
+        vs = _padded_vertices(m)
+        x = geo.wrap_lon(np.degrees(m.v['lonVertex']) - lon0)[vs]
+        y = np.degrees(m.v['latVertex'])[vs]
+        keep = np.nonzero(x.max(1) - x.min(1) <= 180)[0]
+        cache[lon0] = (np.stack([x[keep], y[keep]], -1), keep)
+    return cache[lon0]
 
 
 def _outlines(p):
@@ -218,7 +241,9 @@ def plot_mesh(m, p, values, label, extent=None, cmap='viridis_r', vmin=None, vma
     fig = plt.figure(figsize=(10, 6.2))
     ax = plt.axes(projection=ccrs.PlateCarree(central_longitude=lon0))
     data = ccrs.PlateCarree()
-    pc = PolyCollection(polys, array=np.asarray(values)[keep], cmap=cmap, transform=data,
+    # The polygons are already in the map's own coordinates, so they are drawn with
+    # transData: cartopy does not have to re-project every cell (slow for big meshes).
+    pc = PolyCollection(polys, array=np.asarray(values)[keep], cmap=cmap, transform=ax.transData,
                         edgecolors='face' if m.nCells > 20000 else (0, 0, 0, 0.25),
                         linewidths=0.15, rasterized=True)
     pc.set_clim(vmin if vmin is not None else np.nanmin(values), vmax if vmax is not None else np.nanmax(values))
@@ -263,13 +288,9 @@ def _refinement_extent(p):
 def _fig_boundary_layers(m, p):
     mask = m.v['bdyMaskCell'].astype(int)
     lat0, lon0 = _centre(m, p)
-    latv = np.degrees(m.v['latVertex'])
-    lonv = np.degrees(m.v['lonVertex'])
-    polys = []
-    for i in range(m.nCells):
-        vs = m.voc[i, :m.nEdgesOnCell[i]]
-        x, y = geo.local_xy(latv[vs], lonv[vs], lat0, lon0, 0.0)
-        polys.append(np.column_stack([x, y]))
+    vx, vy = geo.local_xy(np.degrees(m.v['latVertex']), np.degrees(m.v['lonVertex']), lat0, lon0, 0.0)
+    vs = _padded_vertices(m)
+    polys = np.stack([vx[vs], vy[vs]], -1)
     fig, ax = plt.subplots(figsize=(9.5, 7.6))
     ax.add_collection(PolyCollection(polys, facecolors=[LAYER_COLOURS[int(k)] for k in mask],
                                      edgecolors='white', linewidths=0.3))
@@ -277,8 +298,7 @@ def _fig_boundary_layers(m, p):
         blat, blon = geo.cut_boundary(p, n=361)
         bx, by = geo.local_xy(blat, blon, lat0, lon0, 0.0)
         ax.plot(bx, by, color=NAVY, lw=2, ls='--', label='cut line')
-    allxy = np.concatenate(polys)
-    lim = np.abs(allxy).max() * 1.03
+    lim = np.abs(polys).max() * 1.03
     ax.set_xlim(-lim, lim); ax.set_ylim(-lim, lim); ax.set_aspect('equal')
     handles = [Patch(fc=LAYER_COLOURS[0], label='0  interior')] + \
               [Patch(fc=LAYER_COLOURS[k], label=f'{k}  relaxation zone') for k in range(1, 6)] + \
@@ -436,11 +456,20 @@ def _status(results):
 
 
 def write_report(grid_file, p, results, out_dir, name, graph_file=None, part_file=None,
-                 durations=None, nparts=None, made_by='create_regional_mesh.py'):
+                 durations=None, nparts=None, made_by='create_regional_mesh.py', log=None):
     """Write <name>.png and <name>.report.html into out_dir. Returns their paths.
 
-    p may be None (mesh not made by this generator); nparts defaults to p['N']."""
+    p may be None (mesh not made by this generator); nparts defaults to p['N'].
+    log: optional function called with a line per step and its duration."""
+    clock = [time.time()]
+
+    def step(what):
+        if log:
+            log(f'  {what:<34s}{time.time() - clock[0]:6.1f} s')
+        clock[0] = time.time()
+
     m = mc.Mesh(grid_file)
+    step('read the mesh')
     lat0, lon0 = _centre(m, p)
     if nparts is None:
         nparts = p.get('N', 1) if p is not None else 1
@@ -469,6 +498,7 @@ def write_report(grid_file, p, results, out_dir, name, graph_file=None, part_fil
     png_path = os.path.join(out_dir, f'{name}.png')
     with open(png_path, 'wb') as f:
         f.write(main_png)
+    step('mesh map' + (' + zoom' if extra else ''))
 
     ratio_png = None
     if p is not None:
@@ -477,6 +507,7 @@ def write_report(grid_file, p, results, out_dir, name, graph_file=None, part_fil
                            extent=_regional_extent(m, p) if m.regional else _refinement_extent(p),
                            title='Where the cell size departs from the request')
         ratio_png = _png(fig, dpi=130)
+        step('actual / requested size map')
 
     # Schematics (generic) and this mesh's boundary layers
     sch = []
@@ -499,7 +530,9 @@ def write_report(grid_file, p, results, out_dir, name, graph_file=None, part_fil
                     'Boundary layers of this mesh: interior (0), relaxation layers 1–5, specified layers 6–7, '
                     'all beyond the cut line.'))
 
+    step('drawings of the checks' + (' + layers' if m.regional else ''))
     dists = _distributions(m, p, part_file, nparts)
+    step('distributions')
 
     # ---- HTML
     cls, text = _status(results)

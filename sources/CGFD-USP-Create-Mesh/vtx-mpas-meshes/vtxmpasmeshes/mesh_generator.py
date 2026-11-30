@@ -5,6 +5,7 @@ import sys
 import time
 from pathlib import Path
 
+import netCDF4
 import xarray as xr
 import numpy as np
 from scipy.interpolate import interp1d
@@ -12,12 +13,14 @@ from scipy.interpolate import interp1d
 from mpas_tools.mesh.creation.jigsaw_to_netcdf import jigsaw_to_netcdf
 from mpas_tools.mesh.conversion import convert
 from mpas_tools.io import write_netcdf
+from mpas_tools.ocean import inject_spherical_meshDensity
 
 from vtxmpasmeshes.jigsaw_generator import jigsaw_gen_sph_grid
 from vtxmpasmeshes.mpas_plots import view_resolution_map, \
     view_mpas_regional_mesh
 from vtxmpasmeshes.dataset_utilities import distance_latlon_matrix
 from vtxmpasmeshes import mesh_geometry as geo
+from vtxmpasmeshes import mesh_density
 from vtxmpasmeshes.mesh_config import ring_resolution
 
 # sources/MPAS-Limited-Area, independent of the current working directory
@@ -623,7 +626,31 @@ def get_mesh_from_resolution(resolution_ds, basename='./mesh'):
                 graphInfoFileName=out_file_graph_info),
         out_file_mpas)
 
+    print('\n\t .- meshDensity and nominalMinDc')
+    inject_density(out_file_mpas, resolution_ds)
+
     return out_file_mpas, out_file_graph_info
+
+
+def inject_density(mpas_grid_file, resolution_ds):
+    """
+    meshDensity = (min cell width / cell width)**4 and nominalMinDc = min cell width.
+
+    mpas_tools writes meshDensity = 1 everywhere, which tells MONAN that every cell
+    is one of the finest (dx = config_len_disp / meshDensity**0.25): wrong on a
+    variable-resolution mesh. inject_spherical_meshDensity interpolates the same
+    cell-width map JIGSAW was given; nominalMinDc (unit sphere) is what MONAN and
+    scripts_CD-CT use for config_len_disp and the time step. Both are copied
+    unchanged by the regional cut (MPAS-Limited-Area keeps nCells fields and scalars).
+    """
+    cell_width = resolution_ds['resolution'].values
+    inject_spherical_meshDensity(cell_width, resolution_ds['lon'].values,
+                                 resolution_ds['lat'].values, mesh_filename=mpas_grid_file)
+    with netCDF4.Dataset(mpas_grid_file) as nc:
+        radius = float(getattr(nc, 'sphere_radius', 1.0))
+    h_min = float(np.nanmin(cell_width))
+    mesh_density.write_nominal_min_dc(mpas_grid_file, mesh_density.km_to_file_units(h_min, radius))
+    print(f'\tnominalMinDc = {h_min:.4g} km (config_len_disp = {1000 * h_min:.0f} m)')
 
 
 def cut_circular_region(mpas_global_file,

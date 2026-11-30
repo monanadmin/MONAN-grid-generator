@@ -4,7 +4,8 @@ Checks that an MPAS mesh satisfies what MPAS and this generator assume.
 Three groups:
   1. MPAS Voronoi (SCVT) structure: geometry on the sphere, connectivity,
      Voronoi property, areas, dvEdge/dcEdge, near-centroidal cells, smooth
-     grading.
+     grading, and a meshDensity that matches the cell spacing (the model
+     derives its local dx from it).
   2. Limited-area structure (regional meshes): the 7 boundary layers, graph
      file, partition file.
   3. Generator assumptions (need the parameters p from mesh_config.resolve):
@@ -34,6 +35,7 @@ MAX_GRADING = 1.5         # empirical: max size ratio of neighbouring cells
 SIZE_TOL = 0.25           # empirical: |cell size / target - 1| allowed per cell
 SIZE_MEDIAN_TOL = 0.10    # empirical: |median(cell size / target) - 1|
 SIZE_FRACTION = 0.95      # fraction of cells that must be within SIZE_TOL
+MAX_DENSITY_SPREAD = 1.3  # empirical: 95th/5th percentile of spacing * meshDensity**0.25
 
 
 @dataclass
@@ -55,7 +57,7 @@ REQUIRED_VARS = ('nEdgesOnCell', 'cellsOnCell', 'edgesOnCell', 'verticesOnCell',
                  'xCell', 'yCell', 'zCell', 'xVertex', 'yVertex', 'zVertex',
                  'xEdge', 'yEdge', 'zEdge', 'latCell', 'lonCell', 'latVertex', 'lonVertex',
                  'dcEdge', 'dvEdge', 'areaCell', 'areaTriangle', 'kiteAreasOnVertex')
-OPTIONAL_VARS = ('bdyMaskCell', 'bdyMaskEdge', 'bdyMaskVertex')
+OPTIONAL_VARS = ('bdyMaskCell', 'bdyMaskEdge', 'bdyMaskVertex', 'meshDensity', 'nominalMinDc')
 
 
 class Mesh:
@@ -472,13 +474,52 @@ def check_cut_kept(m, p):
 
 
 # --------------------------------------------------------------------------
+def check_mesh_density(m):
+    """The model's local dx = len_disp / meshDensity**0.25 must follow the actual spacing.
+
+    If meshDensity is right, spacing * meshDensity**0.25 is the same in every cell
+    (the finest spacing), up to the normal cell-to-cell scatter; so its spread
+    (95th / 5th percentile) is tested, independently of len_disp. A meshDensity
+    that is constant on a variable-resolution mesh (what mpas_tools writes) gives
+    a spread as large as the mesh's own size range. nominalMinDc, if present,
+    must match that constant. See mesh_density.py."""
+    name = 'meshDensity matches cell spacing'
+    if 'meshDensity' not in m.v:
+        return _res(name, False, 'no meshDensity in the file (MPAS needs it)')
+    rho = np.asarray(m.v['meshDensity'], dtype=float)
+    if not np.all(np.isfinite(rho)) or np.any(rho <= 0):
+        return _res(name, False, 'meshDensity has non-positive or non-finite values')
+    size = cell_size_km(m)
+    r = size * rho ** 0.25                      # = finest spacing everywhere, if right
+    lo, mid, hi = np.nanpercentile(r, [5, 50, 95])
+    spread = hi / lo
+    s_lo, s_hi = np.nanpercentile(size, [5, 95])
+    problems = []
+    if spread > MAX_DENSITY_SPREAD:
+        problems.append(f'spacing x meshDensity^0.25 varies {spread:.2f}x (limit {MAX_DENSITY_SPREAD})')
+    if rho.max() > 1 + 1e-6 or rho.max() < 1 - 1e-3:
+        problems.append(f'max meshDensity = {rho.max():.4g} (should be 1 at the finest cells)')
+    nmd = float(np.asarray(m.v.get('nominalMinDc', 0.0))) * m.km
+    if nmd > 0 and abs(nmd / mid - 1) > SIZE_MEDIAN_TOL:
+        problems.append(f'nominalMinDc = {nmd:.4g} km but the finest spacing implied is {mid:.4g} km')
+    d_lo, d_hi = np.nanpercentile(rho ** -0.25, [5, 95])
+    msg = (f'5-95% range: model dx (len_disp/meshDensity^0.25) {d_hi / d_lo:.3g}x, '
+           f'actual spacing {s_hi / s_lo:.3g}x; spacing x meshDensity^0.25 varies {spread:.2f}x')
+    msg += f'; nominalMinDc = {nmd:.4g} km' if nmd > 0 else '; no nominalMinDc (set config_len_disp)'
+    if problems:
+        msg = '; '.join(problems) + ' - ' + msg
+        if np.ptp(rho) == 0:
+            msg += ' - meshDensity is constant on a variable-resolution mesh: run tools/set_mesh_density.py'
+    return _res(name, not problems, msg)
+
+
 def check_mesh(grid_file, p=None, graph_file=None, partition_file=None, nparts=None):
     """Run every applicable check; returns a list of CheckResult."""
     m = Mesh(grid_file)
     checks = [check_finite, check_on_sphere, check_latlon_consistent,
               check_connectivity, check_euler, check_positive, check_dvdc,
               check_voronoi, check_areas, check_cvt, check_grading,
-              check_boundary_layers]
+              check_mesh_density, check_boundary_layers]
     calls = [(c.__name__, c, ()) for c in checks]
     if graph_file:
         calls.append(('graph.info', check_graph_file, (graph_file,)))
