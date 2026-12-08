@@ -49,6 +49,7 @@ input[type=number] { width: 100%; padding: 6px 8px; border: 1px solid var(--line
 .stat b { display: block; font-size: 17px; }
 .stat small { color: var(--muted); }
 pre { background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px; font: 12px/1.45 Menlo, monospace; white-space: pre-wrap; margin: 0; }
+pre.scroll { max-height: 180px; overflow: auto; }
 .btns { display: flex; gap: 8px; margin-top: 8px; }
 .btns button { flex: 1; padding: 9px; border-radius: 8px; border: 1px solid var(--green); background: var(--green); color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
 .btns button.secondary { background: transparent; color: var(--green); }
@@ -136,6 +137,20 @@ pre { background: var(--code-bg); border: 1px solid var(--line); border-radius: 
       <button id="dlBtn" class="secondary">Download</button>
     </div>
     <p class="hint">Then run: <code>bash scripts/create_mesh.bash mesh_input_file.txt</code></p>
+
+    <h2>points.txt (MPAS-Limited-Area)</h2>
+    <p class="hint" style="margin:0 0 8px">Already have a global mesh? This file cuts the same region out of it with MPAS-Limited-Area, exactly as the generator does for its own cut.</p>
+    <div id="ptsBox">
+      <pre id="ptsOut" class="scroll"></pre>
+      <div class="btns">
+        <button id="ptsCopyBtn">Copy</button>
+        <button id="ptsDlBtn" class="secondary">Download</button>
+      </div>
+      <p class="hint">Then run, from the repository folder:<br>
+        <code>python3 sources/MPAS-Limited-Area/create_region_n_layers_as_input points.txt &lt;global&gt;.grid.nc <span id="ptsNl">8</span></code><br>
+        It writes <code>region.grid.nc</code> and <code>region.graph.info</code> in the current folder. The last number is <span class="k">n_layers</span> (8 gives the 7 boundary layers MPAS needs). Make sure the global mesh has constant cell size around the cut line, where the boundary layers will sit.</p>
+    </div>
+    <p class="hint" id="ptsNone">Choose a <b>Circle</b> or <b>Ellipse</b> cut to get a points file: a global mesh needs no cut.</p>
   </aside>
   <div id="map" role="application" aria-label="Map: click to place the mesh centre, drag the dots to size the shapes"></div>
 </div>
@@ -305,6 +320,26 @@ function inputFile(p, today) {
   L.push('N=' + p.N);
   return L.join('\n') + '\n';
 }
+// MPAS-Limited-Area points file, as vtxmpasmeshes/mesh_generator.write_points_file writes it:
+// a circle as Type: circle (radius in metres); an ellipse as a custom polygon traced on the
+// same local-plane ellipse as mesh_geometry.cut_boundary (360 points, counter-clockwise).
+function f8(v) { return (+v).toFixed(8); }
+function pointsFile(p, today) {
+  var L = ['Name: region'];
+  if (p.cut === 'circle') {
+    L.push('Type: circle', 'Point: ' + f8(p.lat) + ', ' + f8(p.lon), 'radius: ' + (p.cut_radius * 1000).toFixed(3));
+  } else if (p.cut === 'ellipse') {
+    L.push('Type: custom', 'Point: ' + f8(p.lat) + ', ' + f8(p.lon));
+    for (var i = 0, n = 360; i < n; i++) {
+      var t = 2 * Math.PI * i / n;
+      var ll = localToLatLon(p.cut_a_km * Math.cos(t), p.cut_b_km * Math.sin(t), p.lat, p.lon, p.cut_angle);
+      L.push(f8(ll[0]) + ', ' + f8(wrapLon(ll[1])));
+    }
+  } else {
+    return null;
+  }
+  return L.join('\n') + '\n';
+}
 </script>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -469,6 +504,13 @@ function update(opts) {
     $('sMem').textContent = gb >= 1 ? gb.toFixed(1) + ' GB' : Math.round(gb * 1000) + ' MB';
   } else { ['sCells', 'sDt', 'sGrid', 'sMem'].forEach(function (id) { $(id).textContent = '–'; }); }
   $('out').textContent = inputFile(p, new Date().toISOString().slice(0, 10));
+  var pts = errs.length ? null : pointsFile(p);
+  $('ptsBox').style.display = pts ? '' : 'none';
+  $('ptsNone').style.display = pts ? 'none' : '';
+  $('ptsNone').innerHTML = p.cut === 'global'
+    ? 'Choose a <b>Circle</b> or <b>Ellipse</b> cut to get a points file: a global mesh needs no cut.'
+    : 'Fix the inputs above to get a points file.';
+  if (pts) { $('ptsOut').textContent = pts; $('ptsNl').textContent = p.n_layers; }
 }
 
 // --- events
@@ -506,10 +548,18 @@ $('copyBtn').onclick = function () {
     btn.textContent = 'Copied'; setTimeout(function () { btn.textContent = 'Copy'; }, 1500);
   }).catch(function () { var r = document.createRange(); r.selectNodeContents($('out')); var s = getSelection(); s.removeAllRanges(); s.addRange(r); });
 };
-$('dlBtn').onclick = function () {
+function download(text, name) {
   var a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([$('out').textContent], { type: 'text/plain' }));
-  a.download = 'mesh_input_file.txt'; a.click(); URL.revokeObjectURL(a.href);
+  a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+  a.download = name; a.click(); URL.revokeObjectURL(a.href);
+}
+$('dlBtn').onclick = function () { download($('out').textContent, 'mesh_input_file.txt'); };
+$('ptsDlBtn').onclick = function () { download($('ptsOut').textContent, 'points.txt'); };
+$('ptsCopyBtn').onclick = function () {
+  var t = $('ptsOut').textContent, btn = this;
+  (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(function () {
+    btn.textContent = 'Copied'; setTimeout(function () { btn.textContent = 'Copy'; }, 1500);
+  }).catch(function () { var r = document.createRange(); r.selectNodeContents($('ptsOut')); var s = getSelection(); s.removeAllRanges(); s.addRange(r); });
 };
 update();
 </script>
