@@ -1,0 +1,12 @@
+# Coarse test: 40 km in the centre, 80 km around it
+lat=-22.7
+lon=-45.0
+refinement=circle
+high_res=40
+low_res=80
+inner_radius=300
+outer_radius=600
+cut=circle
+N=4
+# Automatic additions (written by create_regional_mesh.py)
+file_name=lat_-22.7_lon_-45_circle_ir_300_or_600_hres_40_lres_80_cut_circle_r_600.region
